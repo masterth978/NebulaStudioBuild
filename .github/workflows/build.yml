@@ -1,1 +1,128 @@
+name: Compilar Nebula Studio Build
 
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      # Desde el celular: sube NebulaStudioBuild-codigo.zip al repositorio y aquí se descomprime.
+      - name: Descomprimir código (si subiste el .zip)
+        run: |
+          if [ -f NebulaStudioBuild-codigo.zip ]; then ZIP="NebulaStudioBuild-codigo.zip"; else ZIP="$(ls -1 *.zip 2>/dev/null | head -1)"; fi
+          if [ -n "$ZIP" ]; then
+            echo "Usando el código de: $ZIP"
+            rm -rf "$RUNNER_TEMP/codigo" && mkdir -p "$RUNNER_TEMP/codigo"
+            unzip -q -o "$ZIP" -d "$RUNNER_TEMP/codigo"
+            F="$(find "$RUNNER_TEMP/codigo" -maxdepth 3 -name settings.gradle.kts | head -1)"
+            if [ -z "$F" ]; then echo "::error::El zip no contiene el proyecto (falta settings.gradle.kts)"; exit 1; fi
+            cp -a "$(dirname "$F")/." .
+          elif [ ! -f settings.gradle.kts ]; then
+            echo "::error::No hay código: sube NebulaStudioBuild-codigo.zip o los archivos del proyecto."
+            exit 1
+          fi
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Preparar Gradle (con caché)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar
+        env:
+          # Clave del asistente de diseño (pestaña IA): Settings > Secrets and variables > Actions > AI_KEY.
+          AI_KEY: ${{ secrets.AI_KEY }}
+          # Opcional (Settings > Secrets and variables > Actions > Variables): otro update.json.
+          UPDATE_URL: ${{ vars.UPDATE_URL }}
+        run: |
+          chmod +x gradlew
+          # Sin la clave la versión saldría sin asistente IA y se repartiría así a todos por la actualización.
+          if [ -z "$AI_KEY" ] && [ ! -f ai.properties ]; then
+            echo "::error::Falta el secreto AI_KEY (Settings > Secrets and variables > Actions > New repository secret). Sin él la pestaña IA no funciona."
+            exit 1
+          fi
+          # Studio busca actualizaciones en las Releases de ESTE repositorio.
+          if [ -z "$UPDATE_URL" ]; then
+            UPDATE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.json"
+          fi
+          echo "Actualizaciones desde: $UPDATE_URL"
+          # Sube en cada compilación: así la nueva se instala encima de la anterior.
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          ./gradlew --no-daemon --stacktrace assembleRelease "-PVERSION_CODE=$VERSION_CODE" "-PUPDATE_URL=$UPDATE_URL"
+          VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          {
+            echo "VERSION=$VERSION"
+            echo "VERSION_CODE=$VERSION_CODE"
+          } >> "$GITHUB_ENV"
+          mkdir -p release
+          cp app/build/outputs/apk/release/app-release.apk release/NebulaStudioBuild.apk
+          ls -la release
+
+      # Archivo que lee Studio al abrirse para saber si hay versión nueva (mismo sistema que Nebula VPN).
+      - name: Preparar actualización (update.json)
+        env:
+          # Variables opcionales: UPDATE_MANDATORY=true obliga a actualizar; UPDATE_NOTES = texto de novedades.
+          MANDATORY: ${{ vars.UPDATE_MANDATORY }}
+          NOTES: ${{ vars.UPDATE_NOTES }}
+        run: |
+          TAG="studio-${VERSION_CODE}"
+          MSG="$(git log -1 --pretty=%B 2>/dev/null || true)"
+          export TAG MSG
+          python3 - <<'PY'
+          import hashlib, json, os
+          apk = "release/NebulaStudioBuild.apk"
+          data = open(apk, "rb").read()
+          msg = os.environ.get("MSG", "").strip()
+          # Mensajes automáticos de la web de GitHub: no sirven como novedades.
+          if msg.lower().startswith(("add files via upload", "update ", "create ", "delete ", "merge ", "upload ")):
+              msg = ""
+          info = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION"],
+              "apkUrl": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['TAG']}/NebulaStudioBuild.apk",
+              "sha256": hashlib.sha256(data).hexdigest(),
+              "size": len(data),
+              "mandatory": (os.environ.get("MANDATORY") or "false").strip().lower() == "true",
+              "notes": (os.environ.get("NOTES") or msg).strip()[:1500],
+          }
+          with open("release/update.json", "w", encoding="utf-8") as f:
+              json.dump(info, f, ensure_ascii=False, indent=2)
+          print(json.dumps(info, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Subir APK (pestaña Actions > artefactos)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nebula Studio Build ${{ env.VERSION }}
+          path: release/NebulaStudioBuild.apk
+
+      # Cada compilación de la rama principal queda en Releases y pasa a ser la "última":
+      # Studio la detecta al abrirse y ofrece actualizar a todos los usuarios.
+      - name: Publicar en Releases (Studio avisa para actualizar)
+        if: github.ref_name == github.event.repository.default_branch
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: studio-${{ env.VERSION_CODE }}
+          target_commitish: ${{ github.sha }}
+          name: Nebula Studio Build ${{ env.VERSION }} (compilación ${{ env.VERSION_CODE }})
+          body: |
+            Descarga **NebulaStudioBuild.apk** e instálala en tu celular.
+            Quien ya tiene Nebula Studio Build verá el aviso «Nueva versión disponible» al abrirla.
+          files: |
+            release/NebulaStudioBuild.apk
+            release/update.json
+          make_latest: true
